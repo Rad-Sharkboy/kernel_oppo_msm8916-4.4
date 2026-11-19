@@ -213,6 +213,7 @@ struct ion_page_pool *ion_page_pool_create(struct device *dev, gfp_t gfp_mask,
 
 void ion_page_pool_destroy(struct ion_page_pool *pool)
 {
+	ion_page_pool_shrink(pool, __GFP_HIGHMEM, INT_MAX);
 	kfree(pool);
 }
 
