@@ -325,7 +325,7 @@ struct apds9921_data {
 	struct i2c_client *client;
 
 	//struct mutex update_lock;
-	struct delayed_work	dwork;		/* for interrupt */
+	struct work_struct irq_work;
 	struct delayed_work	als_dwork;	/* for ALS polling */
 	struct input_dev *input_dev_als;
 	struct input_dev *input_dev_ps;
@@ -343,7 +343,9 @@ struct apds9921_data {
 	struct regulator *vdd;
 	struct regulator *vio;
 
+	int irq_gpio;
 	int irq;
+	bool irq_wake;
 	int als_suspended;
 	int ps_suspended;
 	unsigned int main_ctrl_suspended_value;	/* suspend_resume usage */
@@ -517,15 +519,26 @@ static int apds9921_dd_set_int_cfg(struct i2c_client *client, int int_cfg)
 	return i2c_smbus_write_byte_data(client, APDS9921_DD_INT_CFG_ADDR, int_cfg);
 }
 
-static void apds9921_dd_set_prx_thresh(struct i2c_client *client, int thres_low, int thres_up)
+static int apds9921_dd_set_prx_thresh(struct i2c_client *client,
+				     int low, int high)
 {
 	struct apds9921_data *data = i2c_get_clientdata(client);
+	int ret;
 
-	i2c_smbus_write_word_data(client, APDS9921_DD_PRX_THRES_UP_ADDR, thres_up);
-	i2c_smbus_write_word_data(client, APDS9921_DD_PRX_THRES_LOW_ADDR, thres_low);
-
-	data->pilt = thres_low;
-	data->piht = thres_up;
+	ret = i2c_smbus_write_word_data(client, APDS9921_DD_PRX_THRES_UP_ADDR,
+					high);
+	if (ret < 0)
+		return ret;
+	ret = i2c_smbus_write_word_data(client, APDS9921_DD_PRX_THRES_LOW_ADDR,
+					low);
+	if (ret < 0) {
+		i2c_smbus_write_word_data(client, APDS9921_DD_PRX_THRES_UP_ADDR,
+					  data->piht);
+		return ret;
+	}
+	data->pilt = low;
+	data->piht = high;
+	return 0;
 }
 
 static inline void apds9921_report_abs_ts(struct input_dev *dev,
@@ -564,13 +577,6 @@ static int LuxCalculation(struct i2c_client *client, int clr_data, int als_data)
 	struct apds9921_data *data = i2c_get_clientdata(client);
 	unsigned long long scaled_lux_value, divider;
 	unsigned int luxValue=0;
-	int status1, status2;
-
-	status1 = i2c_smbus_read_byte_data(client, APDS9921_DD_ALS_GAIN_ADDR);
-
-	status2 = i2c_smbus_read_byte_data(client, APDS9921_DD_ALS_MEAS_RATE_ADDR);
-
-	//printk(KERN_ERR"als_res_index = %d, als_gain_index = %d, gain = %x, rate = %x\n", data->als_res_index, data->als_gain_index, status1, status2);
 
 	if (is_project(OPPO_15018))
 		als_data = als_data * 5;
@@ -580,7 +586,7 @@ static int LuxCalculation(struct i2c_client *client, int clr_data, int als_data)
 		als_data = als_data * 3;
 
 	// Apply als calibration gain
-	als_data = als_data * pdev_data->als_gain / 1000;
+	als_data = als_data * data->als_gain / 1000;
 
 	scaled_lux_value = (unsigned long long) als_data * APDS9921_DD_LUX_FACTOR * 1000U * data->als_cal_factor;
 	divider = (unsigned long long) (apds9921_als_meas_rate_tb[data->als_res_index]*apds9921_als_gain_tb[data->als_gain_index] * 100 * 1000);
@@ -635,8 +641,12 @@ static int apds9921_check_intr(struct i2c_client *client)
 	int main_status = 0;
 
 	main_status = i2c_smbus_read_byte_data(client, APDS9921_DD_MAIN_STATUS_ADDR);
+	if (main_status < 0) {
+		dev_err_ratelimited(&client->dev, "status read failed: %d\n", main_status);
+		return main_status;
+	}
 
-	printk(KERN_ERR"%s , main_status = 0x%x\n",__func__, main_status);
+	printk_x(SHOW_LOG,"%s , main_status = 0x%x\n",__func__, main_status);
 
 	if((main_status == 0)||(main_status == 0x20))
 		apds9921_esd_handle(client,1);  // 1 means : intFlag err
@@ -646,7 +656,7 @@ static int apds9921_check_intr(struct i2c_client *client)
 	else
 		data->ps_detection = 1; // near
 
-	printk(KERN_ERR"%s , ps_detection = %d\n",__func__, data->ps_detection);
+	printk_x(SHOW_LOG,"%s , ps_detection = %d\n",__func__, data->ps_detection);
 
 	return main_status;
 }
@@ -655,7 +665,14 @@ static void apds9921_change_ps_threshold(struct i2c_client *client)
 {
 	struct apds9921_data *data = i2c_get_clientdata(client);
 
-	data->ps_data =	i2c_smbus_read_word_data(client, APDS9921_DD_PRX_DATA_ADDR);
+	int ps_data;
+
+	ps_data = i2c_smbus_read_word_data(client, APDS9921_DD_PRX_DATA_ADDR);
+	if (ps_data < 0) {
+		dev_err_ratelimited(&client->dev, "proximity read failed: %d\n", ps_data);
+		return;
+	}
+	data->ps_data = ps_data;
 	data->ps_overflow = data->ps_data >> 11;
 	data->ps_data = data->ps_data & 0x7FF;
 
@@ -668,7 +685,7 @@ static void apds9921_change_ps_threshold(struct i2c_client *client)
 		apds9921_report_abs_ts(data->input_dev_ps, ABS_DISTANCE, data->ps_detection ? 0 : 1);
 		wake_lock_timeout(&data->ps_wakelock, 2*HZ);
 
-		printk(KERN_ERR"%s:ps_data = %d, th_l = %d, th_h = %d, ps_interrutp_state is : %d %s\n",
+		printk_x(SHOW_LOG,"%s:ps_data = %d, th_l = %d, th_h = %d, ps_interrutp_state is : %d %s\n",
 				__func__,data->ps_data, data->pilt, data->piht,data->ps_detection, data->ps_detection?"near":"far");
 	}
 }
@@ -676,13 +693,19 @@ static void apds9921_change_ps_threshold(struct i2c_client *client)
 static void apds9921_change_als_threshold(struct i2c_client *client)
 {
 	struct apds9921_data *data = i2c_get_clientdata(client);
-	int clr_data, als_data;
+	int clr_data, als_data, gain_index, rc;
 	int luxValue=0;
 	unsigned char change_again=0;
 
 	clr_data = i2c_smbus_read_word_data(client, APDS9921_DD_CLEAR_DATA_ADDR);
 	als_data = i2c_smbus_read_word_data(client, APDS9921_DD_ALS_DATA_ADDR);
 
+	if (clr_data < 0 || als_data < 0) {
+		dev_err_ratelimited(&client->dev, "failed light sample: %d/%d\n",
+				    clr_data, als_data);
+		return;
+	}
+	gain_index = data->als_gain_index;
 	luxValue = LuxCalculation(client, clr_data, als_data);
 
 	//printk(KERN_ERR"lux=%d clr_data=%d als_data=%d again=%d als_res=%d\n", luxValue, clr_data, als_data, apds9921_als_gain_tb[data->als_gain_index], data->als_res_index);
@@ -695,20 +718,25 @@ static void apds9921_change_als_threshold(struct i2c_client *client)
 	if (data->als_data >= data->als_threshold_h) {
 		// lower AGAIN if possible
 		if (data->als_gain_index != APDS9921_DD_ALS_GAIN_1X) {
-			data->als_gain_index--;
+			gain_index--;
 			change_again = 1;
 		}
 	}
 	else if (data->als_data < data->als_threshold_l) {
 		// increase AGAIN if possible
 		if (data->als_gain_index != APDS9921_DD_ALS_GAIN_18X) {
-			data->als_gain_index++;
+			gain_index++;
 			change_again = 1;
 		}
 	}
 
 	if (change_again) {
-		apds9921_dd_set_als_gain(client, apds9921_als_gain_bit_tb[data->als_gain_index]);
+		rc = apds9921_dd_set_als_gain(client, apds9921_als_gain_bit_tb[gain_index]);
+		if (rc < 0) {
+			dev_err_ratelimited(&client->dev, "gain write failed: %d\n", rc);
+			return;
+		}
+		data->als_gain_index = gain_index;
 
 		return;
 	}
@@ -720,16 +748,6 @@ static void apds9921_change_als_threshold(struct i2c_client *client)
 	apds9921_report_abs_ts(data->input_dev_als, ABS_MISC, luxValue); // report the lux level
 
 	printk_x(SHOW_LOG,"apds9921 report to HAL, Lux = %d\n", luxValue);
-}
-
-static void apds9921_reschedule_work(struct apds9921_data *data,unsigned long delay)
-{
-	/*
-	 * If work is already scheduled then subsequent schedules will not
-	 * change the scheduled time that's why we have to cancel it first.
-	 */
-	cancel_delayed_work(&data->dwork);
-	queue_delayed_work(apds_workqueue, &data->dwork, delay);
 }
 
 /* ALS polling routine */
@@ -744,45 +762,46 @@ static void apds9921_als_polling_work_handler(struct work_struct *work)
 	// the previous als data is not stable after als enable, so we get rid of the first als data .
 	apds9921_change_als_threshold(client);
 
-	if(data->als_just_enable_flag == 1)
-    {
-        apds9921_dd_set_als_meas_rate(client, APDS9921_DD_ALS_DEFAULT_RES|APDS9921_DD_ALS_DEFAULT_MEAS_RATE);
-	data->als_just_enable_flag = 0;
-    }
+	if (data->als_just_enable_flag &&
+	    !apds9921_dd_set_als_meas_rate(client, APDS9921_DD_ALS_DEFAULT_RES |
+						 APDS9921_DD_ALS_DEFAULT_MEAS_RATE))
+		data->als_just_enable_flag = 0;
 
-	queue_delayed_work(apds_workqueue, &data->als_dwork, msecs_to_jiffies(data->als_poll_delay));	// restart timer
+	if (data->enable_als_sensor)
+		queue_delayed_work(apds_workqueue, &data->als_dwork,
+				   max(1UL, msecs_to_jiffies(data->als_poll_delay)));
 }
 
-/* Interrupt Service Routine */
-static void apds9921_work_handler(struct work_struct *work)
+static void apds9921_irq_work(struct work_struct *work)
 {
-	struct apds9921_data *data = container_of(work, struct apds9921_data, dwork.work);
-	struct i2c_client *client=data->client;
+	struct apds9921_data *data = container_of(work, struct apds9921_data,
+						irq_work);
+	struct i2c_client *client = data->client;
 	int status;
 
-	if(data->enable_ps_sensor > 0)
-	{
+	if (data->enable_ps_sensor) {
 		status = apds9921_check_intr(client);
-
-		if (status & APDS9921_DD_PRX_INT_STATUS)
-		{
+		if (status >= 0 && (status & APDS9921_DD_PRX_INT_STATUS))
 			apds9921_change_ps_threshold(client);
-		}
 	}
-
-	enable_irq(data->irq);
 }
 
-/* assume this is ISR */
-static irqreturn_t apds9921_interrupt(int vec, void *info)
+static irqreturn_t apds9921_interrupt(int irq, void *info)
 {
-	struct i2c_client *client=(struct i2c_client *)info;
+	struct i2c_client *client = info;
 	struct apds9921_data *data = i2c_get_clientdata(client);
 
-	disable_irq_nosync(data->irq);
-	apds9921_reschedule_work(data, 0);
-
+	/* Keep the wake line unmasked while the workqueue is frozen. */
+	queue_work(apds_workqueue, &data->irq_work);
 	return IRQ_HANDLED;
+}
+
+static void apds9921_release_irq(struct apds9921_data *data)
+{
+	if (data->irq_wake)
+		irq_set_irq_wake(data->irq, 0);
+	free_irq(data->irq, data->client);
+	cancel_work_sync(&data->irq_work);
 }
 
 static int apds9921_enable_als_sensor(struct i2c_client *client, int val)
@@ -790,82 +809,61 @@ static int apds9921_enable_als_sensor(struct i2c_client *client, int val)
 	struct apds9921_data *data = i2c_get_clientdata(client);
 	int rc;
 
-	printk("%s: ( %d)\n", __func__, val);
-
-	if ((val != APDS_DISABLE_ALS) && (val != APDS_ENABLE_ALS)) {
-		printk("%s: enable als sensor=%d\n", __func__, val);
-		return -1;
-	}
-
-	if ((data->enable_als_sensor == 0) &&(data->enable_ps_sensor == 0))
-	{
-		/* Power on and initalize the device */
-		if (data->power_on)
-			data->power_on(true);
-
-		rc = apds9921_init_client(client);
-		if (rc) {
-			dev_err(&client->dev, "Failed to init apds993x\n");
-			return rc;
-		}
-	}
-
-	if ((val == APDS_ENABLE_ALS) ) {
-		// turn on light  sensor
-		if (data->enable_als_sensor==APDS_DISABLE_ALS) {
-
-			data->enable_als_sensor = val;
-			if (data->enable_als_sensor == APDS_ENABLE_ALS) {
-
-				printk("%s: enable_als_sensor\n", __func__);
-
-				data->als_just_enable_flag = 1;
-
-                apds9921_dd_set_als_meas_rate(client, APDS9921_DD_ALS_DEFAULT_RES|APDS9921_DD_ALS_MEAS_RATE_50_MS);
-
-				if(data->enable_ps_sensor == 0)     // if ps enable, als also enable.
-					apds9921_dd_set_main_ctrl(client, APDS9921_DD_ALS_EN);
-
-				/*
-				 * If work is already scheduled then subsequent schedules will not
-				 * change the scheduled time that's why we have to cancel it first.
-				 */
-				cancel_delayed_work(&data->als_dwork);
-				flush_delayed_work(&data->als_dwork);
-
-				queue_delayed_work(apds_workqueue, &data->als_dwork, msecs_to_jiffies(data->als_poll_delay));
+	if (val != APDS_DISABLE_ALS && val != APDS_ENABLE_ALS)
+		return -EINVAL;
+	if (val == data->enable_als_sensor &&
+	    (val || data->enable_ps_sensor || !data->power_on_flag))
+		return 0;
+	if (val == APDS_ENABLE_ALS) {
+		if (!data->enable_ps_sensor) {
+			if (data->power_on) {
+				rc = data->power_on(true);
+				if (rc)
+					return rc;
 			}
+			rc = apds9921_init_client(client);
+			if (rc)
+				goto power_off;
 		}
-	}
-	else {
-		//turn off light sensor
-		data->enable_als_sensor = APDS_DISABLE_ALS;
 
-		if(data->enable_ps_sensor == 0)     // if ps disable, als disable.
-			apds9921_dd_set_main_ctrl(client, 0);
-
-		/*
-		 * If work is already scheduled then subsequent schedules will not
-		 * change the scheduled time that's why we have to cancel it first.
-		 */
-		cancel_delayed_work(&data->als_dwork);
-		flush_delayed_work(&data->als_dwork);
-	}
-
-	/* Vote off  regulators if both light and prox sensor are off */
-	if ((data->enable_als_sensor == 0) &&(data->enable_ps_sensor == 0) && (data->power_on))
-	{
-		data->power_on(false);
+		rc = apds9921_dd_set_als_meas_rate(client,
+				APDS9921_DD_ALS_DEFAULT_RES |
+				APDS9921_DD_ALS_MEAS_RATE_50_MS);
+		if (rc)
+			goto power_off;
+		if (!data->enable_ps_sensor) {
+			rc = apds9921_dd_set_main_ctrl(client, APDS9921_DD_ALS_EN);
+			if (rc)
+				goto power_off;
+		}
+		data->als_just_enable_flag = 1;
+		data->enable_als_sensor = val;
+		queue_delayed_work(apds_workqueue, &data->als_dwork,
+				   max(1UL, msecs_to_jiffies(data->als_poll_delay)));
+		return 0;
 	}
 
+	data->enable_als_sensor = APDS_DISABLE_ALS;
+	cancel_delayed_work_sync(&data->als_dwork);
+	if (!data->enable_ps_sensor) {
+		rc = apds9921_dd_set_main_ctrl(client, 0);
+		if (data->power_on)
+			return data->power_on(false);
+		return rc;
+	}
 	return 0;
+
+power_off:
+	if (!data->enable_ps_sensor && data->power_on)
+		data->power_on(false);
+	return rc;
 }
 
 static int apds9921_set_als_poll_delay(struct i2c_client *client, unsigned int val)
 {
 	struct apds9921_data *data = i2c_get_clientdata(client);
 
-	printk("%s : %d\n", __func__, val);
+	printk_x(SHOW_LOG,"%s : %d\n", __func__, val);
 
 	data->als_poll_delay = val;
 
@@ -875,75 +873,87 @@ static int apds9921_set_als_poll_delay(struct i2c_client *client, unsigned int v
 static int apds9921_ps_calibration(struct i2c_client *client)
 {
 	struct apds9921_data *data = i2c_get_clientdata(client);
-	int i, rc= 0;
-	int ps_data=0;
-	int ps_meas_rate;
+	int i, rc = 0, cleanup_rc, total = 0, sample;
+	int rate = -1, offset = data->ps_offset, old_offset = data->ps_offset;
+	bool own_power = !data->enable_als_sensor && !data->enable_ps_sensor;
+	bool own_prx = false, rate_changed = false, can_changed = false;
 
-	if ((data->enable_als_sensor == 0) &&(data->enable_ps_sensor == 0))
-	{
-		/* Power on and initalize the device */
-		if (data->power_on)
-			data->power_on(true);
-
+	if (own_power) {
+		if (data->power_on) {
+			rc = data->power_on(true);
+			if (rc < 0)
+				return rc;
+		}
 		rc = apds9921_init_client(client);
-		if (rc) {
-			dev_err(&client->dev, "Failed to init apds993x\n");
-			return -1;
+		if (rc < 0)
+			goto out;
+	}
+	if (!data->enable_ps_sensor) {
+		own_prx = true;
+		rc = apds9921_dd_set_main_ctrl(client, APDS9921_DD_PRX_EN | APDS9921_DD_ALS_EN);
+		if (rc < 0)
+			goto out;
+	}
+	rate = i2c_smbus_read_byte_data(client, APDS9921_DD_PRX_MEAS_RATE_ADDR);
+	if (rate < 0) {
+		rc = rate;
+		goto out;
+	}
+	can_changed = true;
+	rc = apds9921_dd_set_prx_can(client, 0);
+	if (rc < 0)
+		goto restore;
+	rate_changed = true;
+	rc = apds9921_dd_set_prx_meas_rate(client,
+		0x40 | APDS9921_DD_PRX_DEFAULT_RES | APDS9921_DD_PRX_DEFAULT_MEAS_RATE);
+	if (rc < 0)
+		goto restore;
+	for (i = 0; i < APDS9921_PS_CAL_LOOP; i++) {
+		msleep(70);
+		sample = i2c_smbus_read_word_data(client, APDS9921_DD_PRX_DATA_ADDR);
+		if (sample < 0) {
+			rc = sample;
+			goto restore;
 		}
+		total += sample;
 	}
-
-	apds9921_dd_set_prx_can(client, 0);
-	msleep(10);
-
-	ps_meas_rate = i2c_smbus_read_byte_data(client, APDS9921_DD_PRX_MEAS_RATE_ADDR);
-	if (ps_meas_rate < 0)
-		return -4;
-
-	apds9921_dd_set_prx_meas_rate(client, 0x40|APDS9921_DD_PRX_DEFAULT_RES|APDS9921_DD_PRX_DEFAULT_MEAS_RATE);
-
-	for (i=0; i<APDS9921_PS_CAL_LOOP; i++) {
-		mdelay(70); // must be greater than prx meas rate
-		ps_data += i2c_smbus_read_word_data(client, APDS9921_DD_PRX_DATA_ADDR);
-	}
-
-	apds9921_dd_set_prx_meas_rate(client, ps_meas_rate);
-
-	ps_data = ps_data/i;
-	printk(KERN_ERR"APDS9921_PS_CAL pdata = %d\n", ps_data);
-
-	if ((ps_data <= APDS9921_PS_CAL_CROSSTALK_HIGH) &&  // don't adjust if within
-			(ps_data >= APDS9921_PS_CAL_CROSSTALK_LOW))
-	{
-		printk(KERN_ERR"ps_data = %d, no need to adjust.\n", ps_data);
-
-		data->ps_offset = 0;
-
-		return 0;
-	}
-	else if (ps_data > APDS9921_PS_CAL_CROSSTALK_HIGH)
-	{
-		if (ps_data <= 900)
-		{
-			data->ps_offset = ps_data - APDS9921_PS_CAL_CROSSTALK_HIGH;
-			apds9921_dd_set_prx_can(client, data->ps_offset);
-
-			printk(KERN_ERR"APDS9921_PS_CAL ps_offset = %d\n", data->ps_offset);
+	sample = total / APDS9921_PS_CAL_LOOP;
+	if (sample >= APDS9921_PS_CAL_CROSSTALK_LOW &&
+	    sample <= APDS9921_PS_CAL_CROSSTALK_HIGH)
+		offset = 0;
+	else if (sample > APDS9921_PS_CAL_CROSSTALK_HIGH) {
+		if (sample > 900) {
+			rc = -ERANGE;
+			goto restore;
 		}
-		else
-		{
-			printk(KERN_ERR"ps_data = %d, something over p_sensor.\n", data->ps_data);
-
-			return -1;
-		}
+		offset = sample - APDS9921_PS_CAL_CROSSTALK_HIGH;
 	}
-
-	if ((data->enable_als_sensor == 0) &&(data->enable_ps_sensor == 0) && (data->power_on))
-	{
-		apds9921_dd_set_main_ctrl(client, 0);
-		data->power_on(false);
+	rc = apds9921_dd_set_prx_can(client, offset);
+	if (!rc)
+		data->ps_offset = offset;
+restore:
+	if (rc < 0 && can_changed)
+		apds9921_dd_set_prx_can(client, old_offset);
+	if (rate_changed) {
+		cleanup_rc = apds9921_dd_set_prx_meas_rate(client, rate);
+		if (!rc)
+			rc = cleanup_rc;
 	}
-
-	return data->ps_offset;
+out:
+	if (own_prx && !data->enable_ps_sensor) {
+		cleanup_rc = apds9921_dd_set_main_ctrl(client,
+			data->enable_als_sensor ? APDS9921_DD_ALS_EN : 0);
+		if (!rc)
+			rc = cleanup_rc;
+	}
+	if (own_power && !data->enable_als_sensor && !data->enable_ps_sensor && data->power_on) {
+		cleanup_rc = data->power_on(false);
+		if (!rc)
+			rc = cleanup_rc;
+	}
+	if (rc < 0)
+		dev_err_ratelimited(&client->dev, "proximity calibration failed: %d\n", rc);
+	return rc < 0 ? rc : data->ps_offset;
 }
 
 static int apds9921_enable_ps_sensor(struct i2c_client *client, int val)
@@ -952,18 +962,26 @@ static int apds9921_enable_ps_sensor(struct i2c_client *client, int val)
 	int rc;
 	int init_client_time = 3;
 
-	printk(KERN_ERR"%s: ( %d)\n", __func__, val);
+	printk_x(SHOW_LOG,"%s: ( %d)\n", __func__, val);
 
 	if ((val != APDS_DISABLE_PS) && (val != APDS_ENABLE_PS)) {
 		printk("%s:invalid value=%d\n", __func__, val);
-		return -1;
+		return -EINVAL;
 	}
 
-	if ((data->enable_als_sensor == 0) &&(data->enable_ps_sensor == 0))
+	if (!val && !data->enable_als_sensor && !data->enable_ps_sensor &&
+	    !data->power_on_flag)
+		return 0;
+
+	if (val == APDS_ENABLE_PS && !data->enable_als_sensor &&
+	    !data->enable_ps_sensor)
 	{
 		/* Power on and initalize the device */
-		if (data->power_on)
-			data->power_on(true);
+		if (data->power_on) {
+			rc = data->power_on(true);
+			if (rc)
+				return rc;
+		}
 
 		for(init_client_time = 0; init_client_time < 3; init_client_time ++)
 		{
@@ -978,6 +996,11 @@ static int apds9921_enable_ps_sensor(struct i2c_client *client, int val)
 				break;
 			}
 		}
+		if (rc) {
+			if (data->power_on)
+				data->power_on(false);
+			return rc;
+		}
 	}
 
 	if(val == APDS_ENABLE_PS) {
@@ -986,29 +1009,36 @@ static int apds9921_enable_ps_sensor(struct i2c_client *client, int val)
 
 			data->enable_ps_sensor = val;
 
-			apds9921_dd_set_main_ctrl(client, APDS9921_DD_PRX_EN | APDS9921_DD_ALS_EN);     // when open ps, we need open als too.
-
-			apds9921_dd_set_int_cfg(client, APDS9921_DD_PRX_INT_EN);
-
-			if (ps_min != 0 && ps_min + dirty_adjust_high_thd < ps_adjust_max)
-			{
-				apds9921_dd_set_prx_thresh(client, ps_min + dirty_adjust_low_thd, ps_min + dirty_adjust_high_thd);
-			}
+			rc = apds9921_dd_set_main_ctrl(client,
+					APDS9921_DD_PRX_EN | APDS9921_DD_ALS_EN);
+			if (rc)
+				goto disable_on_error;
+			rc = apds9921_dd_set_int_cfg(client, APDS9921_DD_PRX_INT_EN);
+			if (rc)
+				goto disable_on_error;
+			if (ps_min && ps_min + dirty_adjust_high_thd < ps_adjust_max)
+				rc = apds9921_dd_set_prx_thresh(client,
+					ps_min + dirty_adjust_low_thd,
+					ps_min + dirty_adjust_high_thd);
 			else
-			{
-				apds9921_dd_set_prx_thresh(client, ps_thd_low_highlight, ps_thd_high_highlight);
-			}
+				rc = apds9921_dd_set_prx_thresh(client,
+					ps_thd_low_highlight, ps_thd_high_highlight);
+			if (rc)
+				goto disable_on_error;
 
-			msleep(100); // must be more than APDS9921_DD_PRX_DEFAULT_MEAS_RATE
-
-			data->ps_data = i2c_smbus_read_word_data(client, APDS9921_DD_PRX_DATA_ADDR) & 0x7FF;
+			/* Wait for the first completed proximity measurement. */
+			msleep(100);
+			rc = i2c_smbus_read_word_data(client, APDS9921_DD_PRX_DATA_ADDR);
+			if (rc < 0)
+				goto disable_on_error;
+			data->ps_data = rc & 0x7FF;
 
 			if (data->ps_data >= data->piht)
 				data->ps_detection = 1;
 			else
 				data->ps_detection = 0;
 
-			printk(KERN_ERR"%s:ps_data = %d, th_l = %d, th_h = %d, ps_original_state is : %d %s\n",
+			printk_x(SHOW_LOG,"%s:ps_data = %d, th_l = %d, th_h = %d, ps_original_state is : %d %s\n",
 					__func__,data->ps_data, data->pilt, data->piht,data->ps_detection, data->ps_detection?"near":"far");
 
 			apds9921_report_abs_ts(data->input_dev_ps, ABS_DISTANCE, data->ps_detection ? 0 : 1);
@@ -1040,6 +1070,10 @@ static int apds9921_enable_ps_sensor(struct i2c_client *client, int val)
 	}
 
 	return 0;
+
+disable_on_error:
+	apds9921_enable_ps_sensor(client, APDS_DISABLE_PS);
+	return rc;
 }
 
 /*
@@ -1053,6 +1087,8 @@ static ssize_t apds9921_show_clr_data(struct device *dev,
 	int clr_data;
 
 	clr_data = i2c_smbus_read_word_data(client, APDS9921_DD_CLEAR_DATA_ADDR);
+	if (clr_data < 0)
+		return clr_data;
 
 	return sprintf(buf, "%d\n", clr_data);
 }
@@ -1067,6 +1103,8 @@ static ssize_t apds9921_show_als_data(struct device *dev,
 	int als_data;
 
 	als_data = i2c_smbus_read_word_data(client, APDS9921_DD_ALS_DATA_ADDR);
+	if (als_data < 0)
+		return als_data;
 
 	return sprintf(buf, "%d\n", als_data);
 }
@@ -1078,7 +1116,10 @@ static ssize_t apds9921_show_ps_data(struct device *dev, struct device_attribute
 	struct i2c_client *client = to_i2c_client(dev);
 	int ps_data;
 
-	ps_data = i2c_smbus_read_word_data(client, APDS9921_DD_PRX_DATA_ADDR) & 0x7FF;
+	ps_data = i2c_smbus_read_word_data(client, APDS9921_DD_PRX_DATA_ADDR);
+	if (ps_data < 0)
+		return ps_data;
+	ps_data &= 0x7ff;
 
 	return sprintf(buf, "%d\n", ps_data);
 }
@@ -1099,18 +1140,14 @@ static ssize_t apds9921_store_proximity_enable(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
 	struct i2c_client *client = to_i2c_client(dev);
-	unsigned long val = simple_strtoul(buf, NULL, 10);
+	unsigned int val;
+	int ret;
 
-	printk("%s: enable ps senosr ( %ld)\n", __func__, val);
-
-	if ((val != APDS_DISABLE_PS) && (val != APDS_ENABLE_PS) ) {
-		printk("**%s:store invalid value=%ld\n", __func__, val);
-		return count;
-	}
-
-	apds9921_enable_ps_sensor(client, val);
-
-	return count;
+	ret = kstrtouint(buf, 10, &val);
+	if (ret)
+		return ret;
+	ret = apds9921_enable_ps_sensor(client, val);
+	return ret ? ret : count;
 }
 
 static DEVICE_ATTR(proximity_enable, 0664,
@@ -1129,20 +1166,14 @@ static ssize_t apds9921_store_light_enable(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
 	struct i2c_client *client = to_i2c_client(dev);
-	unsigned long val = simple_strtoul(buf, NULL, 10);
+	unsigned int val;
+	int ret;
 
-	printk("%s: enable als sensor ( %ld)\n", __func__, val);
-
-	if ((val != APDS_DISABLE_ALS) &&
-			(val != APDS_ENABLE_ALS)) {
-
-		printk("**%s: store invalid value=%ld\n", __func__, val);
-		return count;
-	}
-
-	apds9921_enable_als_sensor(client, val);
-
-	return count;
+	ret = kstrtouint(buf, 10, &val);
+	if (ret)
+		return ret;
+	ret = apds9921_enable_als_sensor(client, val);
+	return ret ? ret : count;
 }
 
 static DEVICE_ATTR(light_enable, 0664,
@@ -1172,7 +1203,7 @@ static int apds9921_init_client(struct i2c_client *client)
 	int err;
 	int id;
 
-	printk(KERN_ERR"%s.\n", __func__);
+	printk_x(SHOW_LOG,"%s.\n", __func__);
 
 #if 0
 	{
@@ -1194,13 +1225,15 @@ static int apds9921_init_client(struct i2c_client *client)
 		return err;
 
 	id = i2c_smbus_read_byte_data(client, APDS9921_DD_PART_ID_ADDR);
+	if (id < 0)
+		return id;
 	if (id == 0xB1)
 	{
-		printk(KERN_EMERG"chip APDS-9921.\n");
+		printk_x(SHOW_LOG,"chip APDS-9921.\n");
 	}
 	else if (id == 0xB3)
 	{
-		printk(KERN_EMERG"chip APDS-9922.\n");
+		printk_x(SHOW_LOG,"chip APDS-9922.\n");
 	}
 	else {
 		printk(KERN_EMERG"Not chip APDS-9921 or APDS-9922.\n");
@@ -1234,7 +1267,9 @@ static int apds9921_init_client(struct i2c_client *client)
 	/* PS_THRES_UP & PS_THRES_DOWN */
 	//	apds9921_dd_set_prx_thresh(client, data->ps_threshold, data->ps_threshold); // init threshold for proximity
 
-	i2c_smbus_write_byte_data(client, APDS9921_DD_ALS_THRES_UP_ADDR, 0);
+	err = i2c_smbus_write_byte_data(client, APDS9921_DD_ALS_THRES_UP_ADDR, 0);
+	if (err < 0)
+		return err;
 
 	/* PS Offset */
 	err = apds9921_dd_set_prx_can(client, data->ps_offset);
@@ -1264,7 +1299,7 @@ static int apds9921_sensor_regulator_configure(struct apds9921_data *data, bool 
 {
 	int rc;
 
-	printk(KERN_ERR"%s, on = %d\n", __func__, on);
+	printk_x(SHOW_LOG,"%s, on = %d\n", __func__, on);
 
 	if (!on) {
 		if (regulator_count_voltages(data->vdd) > 0)
@@ -1357,7 +1392,7 @@ static int apds9921_sensor_regulator_power_on(struct apds9921_data *data, bool o
 {
 	int rc = 0;
 
-	printk(KERN_ERR"%s, on = %d\n", __func__, on);
+	printk_x(SHOW_LOG,"%s, on = %d\n", __func__, on);
 
 	if (!on) {
 		rc = regulator_disable(data->vdd);
@@ -1436,82 +1471,60 @@ static int apds_parse_dt(struct device *dev, struct apds9921_data *data)
 	data->exit = sensor_platform_hw_exit;
 	data->power_on = sensor_platform_hw_power_on;
 
-	data->irq = of_get_named_gpio_flags(np, "apds,irq-gpio", 0, NULL);
-	if (data->irq < 0)
-	{
-		dev_err(dev, "Unable to read irq-gpio\n");
-		return -1;
-	}
-
-	printk("%s, irq = %d\n", __func__, data->irq);
-
-	return 0;
+	data->irq_gpio = of_get_named_gpio_flags(np, "apds,irq-gpio", 0, NULL);
+	return data->irq_gpio < 0 ? data->irq_gpio : 0;
 }
 
 #ifdef APDS9921_ALSPS_DYNAMIC_THRESHOLD
 static void sample_work_func(struct work_struct *work)
 {
-	struct apds9921_data *data;
-	struct i2c_client *client;
-	int i, rc;
-	uint16_t ps, als;
+	struct i2c_client *client = apds9921_i2c_client;
+	struct apds9921_data *data = pdev_data;
+	int i, rc = 0, ps, als;
+	bool own_power, own_prx = false;
 
-	printk("%s ps rboot sample start\n", __func__);
-
-	if (apds9921_i2c_client != NULL)
-		client = apds9921_i2c_client;
-	else{
-		printk(KERN_EMERG"%s:apds9921: sample fail because of global pointer is NULL\n",__func__);
+	if (!client || !data)
 		return;
-	}
-
-	data = pdev_data;
-	if (data == NULL)
-		return;
-
-	if ((data->enable_als_sensor == 0) &&(data->enable_ps_sensor == 0))
-	{
-		/* Power on and initalize the device */
-		if (data->power_on)
-			data->power_on(true);
-
-		rc = apds9921_init_client(client);
-		if (rc) {
-			dev_err(&client->dev, "Failed to init apds993x\n");
-			return ;
+	own_power = !data->enable_als_sensor && !data->enable_ps_sensor;
+	if (own_power) {
+		if (data->power_on) {
+			rc = data->power_on(true);
+			if (rc < 0)
+				return;
 		}
+		rc = apds9921_init_client(client);
+		if (rc < 0)
+			goto out;
 	}
-
-	if (data->enable_ps_sensor==0) {
-		apds9921_dd_set_main_ctrl(client, 1);
+	if (!data->enable_ps_sensor) {
+		own_prx = true;
+		rc = apds9921_dd_set_main_ctrl(client, APDS9921_DD_PRX_EN | APDS9921_DD_ALS_EN);
+		if (rc < 0)
+			goto out;
 	}
-
 	msleep(10);
-
-	for (i = 0; i < 10; i++){
+	for (i = 0; i < 10; i++) {
 		als = i2c_smbus_read_word_data(client, APDS9921_DD_ALS_DATA_ADDR);
-		if (als < 8000){
-			ps = i2c_smbus_read_word_data(client,APDS9921_DD_PRX_DATA_ADDR) & 0x7FF;
-
-			pr_err("%s ps = %d \n", __func__, ps);
-
-			if( (ps != 0) &&((ps_min == 0) || (ps_min > ps)))
-				ps_min = ps;
+		if (als >= 0 && als < 8000) {
+			ps = i2c_smbus_read_word_data(client, APDS9921_DD_PRX_DATA_ADDR);
+			if (ps >= 0) {
+				ps &= 0x7ff;
+				if (ps && (!ps_min || ps_min > ps))
+					ps_min = ps;
+			}
 		}
 		msleep(80);
 	}
-
 	if (ps_min > ps_adjust_max)
 		ps_min = 0;
-
-	if (data->enable_ps_sensor==0) {
-		apds9921_dd_set_main_ctrl(client, 0);
-	}
-
-	if ((data->enable_als_sensor == 0) && (data->enable_ps_sensor == 0) && (data->power_on))
+out:
+	if (rc < 0)
+		dev_err_ratelimited(&client->dev, "proximity startup sample failed: %d\n", rc);
+	if (own_prx && !data->enable_ps_sensor)
+		apds9921_dd_set_main_ctrl(client,
+			data->enable_als_sensor ? APDS9921_DD_ALS_EN : 0);
+	if (own_power && !data->enable_als_sensor && !data->enable_ps_sensor && data->power_on)
 		data->power_on(false);
-
-	pr_err("%s ps_min:%d \n", __func__,  ps_min);
 }
 #endif
 
@@ -1801,27 +1814,16 @@ static struct kobj_attribute ps_enable =
 };
 static ssize_t apds9921_alsps_ps_thd_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
 {
-	u32 data[2];
-	struct apds9921_data *p_data = i2c_get_clientdata(apds9921_i2c_client);
+	int low, high, ret;
 
-	if (sscanf(buf, "%d %d", (unsigned int *)&data[0],(unsigned int *)&data[1]) == 2)
-	{
-		//printk(KERN_ERR"algo set --- low_thd:%5d, high_thd:%5d \n", data[0], data[1]);
+	if (sscanf(buf, "%d %d", &low, &high) != 2 ||
+	    low < 0 || high < low || high > 0x7ff)
+		return -EINVAL;
+	if (!pdev_data->enable_ps_sensor)
+		return count;
 
-		if(pdev_data->enable_ps_sensor == 0)
-			return count;
-
-		p_data->piht = data[1];
-		p_data->pilt = data[0];
-
-		apds9921_dd_set_prx_thresh(apds9921_i2c_client, p_data->pilt, p_data->piht);
-	}
-	else
-	{
-		printk("%s the buf format is error.\n", __func__);
-	}
-
-	return count;
+	ret = apds9921_dd_set_prx_thresh(apds9921_i2c_client, low, high);
+	return ret ? ret : count;
 }
 static struct kobj_attribute ps_thd =
 {
@@ -1932,7 +1934,7 @@ static int apds9921_probe(struct i2c_client *client,
 {
 	struct i2c_adapter *adapter = to_i2c_adapter(client->dev.parent);
 	struct apds9921_data *data;
-	int err = 0, irq = 0;
+	int err = 0;
 
 	printk("%s start.\n", __func__);
 
@@ -1975,7 +1977,9 @@ static int apds9921_probe(struct i2c_client *client,
 	data->main_ctrl_suspended_value = 0;	/* suspend_resume usage */
 
 	//mutex_init(&data->update_lock);
-	apds_parse_dt(&client->dev, data);
+	err = apds_parse_dt(&client->dev, data);
+	if (err)
+		goto free_data;
 
 	wake_lock_init(&data->ps_wakelock,WAKE_LOCK_SUSPEND, "apds_input_wakelock");
 
@@ -2004,37 +2008,29 @@ static int apds9921_probe(struct i2c_client *client,
 	if (err)
 		goto exit_init_client_fail;
 
-	err = gpio_request(data->irq, "apds_irq");
+	err = gpio_request(data->irq_gpio, "apds_irq");
 	if (err)
-	{
-		printk("Unable to request GPIO.\n");
-		goto exit_kfree;
+		goto exit_init_client_fail;
+	err = gpio_direction_input(data->irq_gpio);
+	if (err)
+		goto exit_free_gpio;
+	data->irq = gpio_to_irq(data->irq_gpio);
+	if (data->irq < 0) {
+		err = data->irq;
+		goto exit_free_gpio;
 	}
 
-	gpio_direction_input(data->irq);
-	irq = gpio_to_irq(data->irq);
-	if (irq < 0)
-	{
-		printk("Unable to request gpio irq. int pin = %d, irq = %d, err=%d\n", data->irq, irq, err);
-		gpio_free(data->irq);
-
-		goto exit_kfree;
-	}
-
-	if (request_irq(irq, apds9921_interrupt, IRQF_TRIGGER_FALLING, APDS9921_DRV_NAME, (void *)client))
-	{
-		printk("%s Could not allocate APDS9950_INT !\n", __func__);
-		goto exit_kfree;
-	}
-
-	irq_set_irq_wake(client->irq, 1);
-
-	// interrupt
-	INIT_DELAYED_WORK(&data->dwork, apds9921_work_handler);
-	// polling : ALS
+	INIT_WORK(&data->irq_work, apds9921_irq_work);
 	INIT_DELAYED_WORK(&data->als_dwork, apds9921_als_polling_work_handler);
+	err = request_irq(data->irq, apds9921_interrupt, IRQF_TRIGGER_FALLING,
+			  APDS9921_DRV_NAME, client);
+	if (err)
+		goto exit_free_gpio;
 
-	printk("%s interrupt is hooked\n", __func__);
+	err = irq_set_irq_wake(data->irq, 1);
+	data->irq_wake = !err;
+	if (err)
+		dev_warn(&client->dev, "Failed to enable sensor IRQ wake: %d\n", err);
 
 	/* Register to Input Device */
 	data->input_dev_als = devm_input_allocate_device(&client->dev);
@@ -2048,7 +2044,7 @@ static int apds9921_probe(struct i2c_client *client,
 	if (!data->input_dev_ps) {
 		err = -ENOMEM;
 		printk("Failed to allocate input device ps\n");
-		goto exit_free_dev_als;
+		goto exit_free_irq;
 	}
 
 	set_bit(EV_ABS, data->input_dev_als->evbit);
@@ -2065,7 +2061,7 @@ static int apds9921_probe(struct i2c_client *client,
 		err = -ENOMEM;
 		printk("Unable to register input device als: %s\n",
 				data->input_dev_als->name);
-		goto exit_free_dev_ps;
+		goto exit_free_irq;
 	}
 
 	err = input_register_device(data->input_dev_ps);
@@ -2073,14 +2069,16 @@ static int apds9921_probe(struct i2c_client *client,
 		err = -ENOMEM;
 		printk("Unable to register input device ps: %s\n",
 				data->input_dev_ps->name);
-		goto exit_free_dev_ps;
+		goto exit_free_irq;
+	}
+
+	if (data->power_on) {
+		err = data->power_on(false);
+		if (err)
+			goto exit_free_irq;
 	}
 
 #ifdef APDS9921_ALSPS_DYNAMIC_THRESHOLD
-	INIT_DELAYED_WORK(&sample_ps_work, sample_work_func);
-
-	queue_delayed_work(apds_workqueue,&sample_ps_work, msecs_to_jiffies(5000));
-
 	init_waitqueue_head(&enable_wq);
 #endif
 
@@ -2094,7 +2092,7 @@ static int apds9921_probe(struct i2c_client *client,
 	err = sensors_classdev_register(&data->input_dev_als->dev, &data->als_cdev);
 	if (err) {
 		pr_err("%s: Unable to register to sensors class: %d\n",__func__, err);
-		goto exit_free_dev_ps;
+		goto exit_free_irq;
 	}
 
 	err = sensors_classdev_register(&data->input_dev_ps->dev, &data->ps_cdev);
@@ -2114,8 +2112,10 @@ static int apds9921_probe(struct i2c_client *client,
 	apds9921_ftm.priv_data = data;
 	register_single_dev_ftm(&apds9921_ftm);
 
-	if (data->power_on)
-		err = data->power_on(false);
+#ifdef APDS9921_ALSPS_DYNAMIC_THRESHOLD
+	INIT_DELAYED_WORK(&sample_ps_work, sample_work_func);
+	queue_delayed_work(apds_workqueue, &sample_ps_work, msecs_to_jiffies(5000));
+#endif
 
 	printk("%s support ver. %s enabled\n", __func__, DRIVER_VERSION);
 
@@ -2125,19 +2125,23 @@ exit_unregister_ps_ioctl:
 	sensors_classdev_unregister(&data->ps_cdev);
 exit_unregister_als_ioctl:
 	sensors_classdev_unregister(&data->als_cdev);
-exit_free_dev_ps:
-exit_free_dev_als:
 exit_free_irq:
-	free_irq(data->irq, client);
-exit_kfree:
+	apds9921_release_irq(data);
+	data->enable_als_sensor = 0;
+	cancel_delayed_work_sync(&data->als_dwork);
+exit_free_gpio:
+	gpio_free(data->irq_gpio);
 exit_init_client_fail:
 	data->power_on(false);
 exit_data_power_on:
 	data->exit();
 exit_data_init:
 	wake_lock_destroy(&data->ps_wakelock);
-	kfree(data);
+free_data:
+	i2c_set_clientdata(client, NULL);
 	pdev_data = NULL;
+	apds9921_i2c_client = NULL;
+	kfree(data);
 exit:
 	return err;
 }
@@ -2146,19 +2150,30 @@ static int apds9921_remove(struct i2c_client *client)
 {
 	struct apds9921_data *data = i2c_get_clientdata(client);
 
-	/* Power down the device */
-	apds9921_dd_set_main_ctrl(client, 0);
-
+	unregister_single_dev_ftm(&apds9921_ftm);
 	sysfs_remove_group(&client->dev.kobj, &apds9921_attr_group);
+	sensors_classdev_unregister(&data->ps_cdev);
+	sensors_classdev_unregister(&data->als_cdev);
 
-	free_irq(data->irq, client);
+	apds9921_release_irq(data);
+	gpio_free(data->irq_gpio);
+#ifdef APDS9921_ALSPS_DYNAMIC_THRESHOLD
+	cancel_delayed_work_sync(&sample_ps_work);
+#endif
+	data->enable_als_sensor = 0;
+	cancel_delayed_work_sync(&data->als_dwork);
 
+	if (data->power_on_flag) {
+		apds9921_dd_set_main_ctrl(client, 0);
+		data->power_on(false);
+	}
+	data->exit();
 	wake_lock_destroy(&data->ps_wakelock);
 
-	kfree(data);
-
+	i2c_set_clientdata(client, NULL);
 	pdev_data = NULL;
-
+	apds9921_i2c_client = NULL;
+	kfree(data);
 	return 0;
 }
 
@@ -2179,9 +2194,10 @@ static int apds9921_suspend(struct device *dev)
 			dev_err(&data->client->dev,"Disable light sensor fail! rc=%d\n", rc);
 	}
 
-	if (data->irq && data->enable_ps_sensor)
-	{
+	/* Leave wake-capable proximity interrupts for the PM core. */
+	if (!data->irq_wake && data->enable_ps_sensor) {
 		disable_irq(data->irq);
+		data->ps_suspended = 1;
 	}
 
 	return 0;
@@ -2201,9 +2217,9 @@ static int apds9921_resume(struct device *dev)
 		if (rc)
 			dev_err(&data->client->dev,"Disable light sensor fail! rc=%d\n", rc);
 	}
-	if (data->irq && data->enable_ps_sensor)
-	{
+	if (data->ps_suspended) {
 		enable_irq(data->irq);
+		data->ps_suspended = 0;
 	}
 
 	return 0;
