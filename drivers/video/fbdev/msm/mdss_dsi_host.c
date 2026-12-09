@@ -1830,38 +1830,29 @@ static int mdss_dsi_cmds2buf_tx(struct mdss_dsi_ctrl_pdata *ctrl,
 	return tot;
 }
 
-/**
- * __mdss_dsi_cmd_mode_config() - Enable/disable command mode engine
- * @ctrl: pointer to the dsi controller structure
- * @enable: true to enable command mode, false to disable command mode
- *
- * This function can be used to temporarily enable the command mode
- * engine (even for video mode panels) so as to transfer any dma commands to
- * the panel. It can also be used to disable the command mode engine
- * when no longer needed.
- *
- * Return: true, if there was a mode switch to command mode for video mode
- * panels.
- */
-static inline bool __mdss_dsi_cmd_mode_config(
-	struct mdss_dsi_ctrl_pdata *ctrl, bool enable)
+/* A deferred broadcast keeps its temporary mode bits until the trigger. */
+static void mdss_dsi_cmd_mode_enable(struct mdss_dsi_ctrl_pdata *ctrl)
 {
-	bool mode_changed = false;
-	u32 dsi_ctrl;
+	u32 val = MIPI_INP(ctrl->ctrl_base + 0x0004);
+	u32 missing = (BIT(0) | BIT(2)) & ~val;
 
-	dsi_ctrl = MIPI_INP((ctrl->ctrl_base) + 0x0004);
-	/* enable command mode if not already set */
-	if (enable) {
-		if (!(dsi_ctrl & BIT(2))) {
-			MIPI_OUTP((ctrl->ctrl_base) + 0x0004,
-				dsi_ctrl | BIT(0) | BIT(2));
-			mode_changed = true;
-		}
-	} else {
-		MIPI_OUTP((ctrl->ctrl_base) + 0x0004, dsi_ctrl & ~BIT(2));
+	if (missing) {
+		ctrl->cmd_cfg_restore |= missing;
+		MIPI_OUTP(ctrl->ctrl_base + 0x0004, val | missing);
+		wmb();
 	}
+}
 
-	return mode_changed;
+static void mdss_dsi_cmd_mode_restore(struct mdss_dsi_ctrl_pdata *ctrl)
+{
+	u32 val;
+
+	if (!ctrl || !ctrl->cmd_cfg_restore)
+		return;
+	val = MIPI_INP(ctrl->ctrl_base + 0x0004);
+	MIPI_OUTP(ctrl->ctrl_base + 0x0004, val & ~ctrl->cmd_cfg_restore);
+	wmb();
+	ctrl->cmd_cfg_restore = 0;
 }
 
 /*
@@ -1889,8 +1880,7 @@ int mdss_dsi_cmds_tx(struct mdss_dsi_ctrl_pdata *ctrl,
 				goto do_send;
 			}
 
-			mctrl->cmd_cfg_restore =
-					__mdss_dsi_cmd_mode_config(mctrl, 1);
+			mdss_dsi_cmd_mode_enable(mctrl);
 		} else if (!ctrl->do_unicast) {
 			/* broadcast cmds, let cmd_trigger do it */
 			return 0;
@@ -1902,22 +1892,15 @@ int mdss_dsi_cmds_tx(struct mdss_dsi_ctrl_pdata *ctrl,
 				ctrl->ndx, ctrl->do_unicast);
 
 do_send:
-	ctrl->cmd_cfg_restore = __mdss_dsi_cmd_mode_config(ctrl, 1);
+	mdss_dsi_cmd_mode_enable(ctrl);
 
 	len = mdss_dsi_cmds2buf_tx(ctrl, cmds, cnt, use_dma_tpg);
 	if (!len)
 		pr_err("%s: failed to call\n", __func__);
 
-	if (!ctrl->do_unicast) {
-		if (mctrl && mctrl->cmd_cfg_restore) {
-			__mdss_dsi_cmd_mode_config(mctrl, 0);
-			mctrl->cmd_cfg_restore = false;
-		}
-
-		if (ctrl->cmd_cfg_restore) {
-			__mdss_dsi_cmd_mode_config(ctrl, 0);
-			ctrl->cmd_cfg_restore = false;
-		}
+	if (!ctrl->do_unicast || !len) {
+		mdss_dsi_cmd_mode_restore(mctrl);
+		mdss_dsi_cmd_mode_restore(ctrl);
 	}
 
 	return len;
@@ -1978,8 +1961,7 @@ int mdss_dsi_cmds_rx(struct mdss_dsi_ctrl_pdata *ctrl,
 				goto do_send;
 			}
 
-			mctrl->cmd_cfg_restore =
-					__mdss_dsi_cmd_mode_config(mctrl, 1);
+			mdss_dsi_cmd_mode_enable(mctrl);
 		} else {
 			/* skip cmds, let cmd_trigger do it */
 			return 0;
@@ -1988,7 +1970,7 @@ int mdss_dsi_cmds_rx(struct mdss_dsi_ctrl_pdata *ctrl,
 	}
 
 do_send:
-	ctrl->cmd_cfg_restore = __mdss_dsi_cmd_mode_config(ctrl, 1);
+	mdss_dsi_cmd_mode_enable(ctrl);
 
 	if (rlen <= 2) {
 		short_response = 1;
@@ -2160,15 +2142,8 @@ skip_max_pkt_size:
 	}
 end:
 
-	if (mctrl && mctrl->cmd_cfg_restore) {
-		__mdss_dsi_cmd_mode_config(mctrl, 0);
-		mctrl->cmd_cfg_restore = false;
-	}
-
-	if (ctrl->cmd_cfg_restore) {
-		__mdss_dsi_cmd_mode_config(ctrl, 0);
-		ctrl->cmd_cfg_restore = false;
-	}
+	mdss_dsi_cmd_mode_restore(mctrl);
+	mdss_dsi_cmd_mode_restore(ctrl);
 
 	if (rp->len && (rp->len != rp->read_cnt))
 		pr_err("Bytes read: %d requested:%d mismatch\n",
@@ -2273,8 +2248,7 @@ static int mdss_dsi_cmd_dma_tx(struct mdss_dsi_ctrl_pdata *ctrl,
 		} else {
 			pr_warn("%s: dma tx timed out, resetting DSI controller\n",
 				__func__);
-			mdss_dsi_sw_reset(ctrl, false);
-			mdss_dsi_disable_irq(ctrl, DSI_CMD_TERM);
+			mdss_dsi_sw_reset(ctrl, true);
 			ret = -ETIMEDOUT;
 		}
 	}

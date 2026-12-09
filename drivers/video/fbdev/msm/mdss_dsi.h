@@ -558,7 +558,7 @@ struct mdss_dsi_ctrl_pdata {
 
 	unsigned long dma_size;
 	dma_addr_t dma_addr;
-	bool cmd_cfg_restore;
+	u32 cmd_cfg_restore;
 	bool do_unicast;
 
 	bool idle_enabled;
