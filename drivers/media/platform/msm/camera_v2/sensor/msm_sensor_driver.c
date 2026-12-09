@@ -741,9 +741,65 @@ static int32_t msm_sensor_driver_is_special_support(
 	return rc;
 }
 
-/* static function definition */
+#ifdef CONFIG_COMPAT
+/* Wire layout used by the 32-bit MSM8916 HAL on the 3.10 kernel. */
+struct msm_sensor_slave_legacy32 {
+	char sensor_name[MAX_SENSOR_NAME];
+	char eeprom_name[MAX_SENSOR_NAME];
+	char actuator_name[MAX_SENSOR_NAME];
+	char ois_name[MAX_SENSOR_NAME];
+	char flash_name[MAX_SENSOR_NAME];
+	enum msm_sensor_camera_id_t camera_id;
+	u16 slave_addr;
+	enum i2c_freq_mode_t i2c_freq_mode;
+	enum msm_camera_i2c_reg_addr_type addr_type;
+	u16 sensor_id_reg_addr;
+	u16 sensor_id;
+	struct msm_sensor_power_setting_array32 power_setting_array;
+	u8 is_init_params_valid;
+	struct msm_sensor_init_params sensor_init_params;
+	u8 is_flash_supported;
+};
+
+static int msm_sensor_copy_slave_info32(void __user *setting,
+	struct msm_camera_sensor_slave_info32 *info, bool legacy_compat,
+	bool *flash_supported)
+{
+	struct msm_sensor_slave_legacy32 *old;
+
+	if (!legacy_compat)
+		return copy_from_user(info, setting, sizeof(*info)) ? -EFAULT : 0;
+
+	BUILD_BUG_ON(sizeof(struct msm_sensor_slave_legacy32) != 1560);
+	BUILD_BUG_ON(offsetof(struct msm_sensor_slave_legacy32, sensor_id_reg_addr)
+		!= offsetof(struct msm_camera_sensor_slave_info32, sensor_id_info));
+	BUILD_BUG_ON(offsetof(struct msm_sensor_slave_legacy32, power_setting_array)
+		!= 180);
+
+	old = memdup_user(setting, sizeof(*old));
+	if (IS_ERR(old))
+		return PTR_ERR(old);
+
+	memcpy(info, old, offsetof(struct msm_sensor_slave_legacy32,
+		sensor_id_reg_addr));
+	info->sensor_id_info.sensor_id_reg_addr = old->sensor_id_reg_addr;
+	info->sensor_id_info.sensor_id = old->sensor_id;
+	info->sensor_id_info.sensor_id_mask = 0;
+	info->power_setting_array = old->power_setting_array;
+	info->is_init_params_valid = old->is_init_params_valid;
+	info->sensor_init_params = old->sensor_init_params;
+	info->output_format = MSM_SENSOR_BAYER;
+	info->bypass_video_node_creation = 0;
+	*flash_supported = !!old->is_flash_supported;
+
+	kfree(old);
+	return 0;
+}
+#endif
+
 int32_t msm_sensor_driver_probe(void *setting,
-	struct msm_sensor_info_t *probed_info, char *entity_name)
+	struct msm_sensor_info_t *probed_info, char *entity_name,
+	bool legacy_compat)
 {
 	int32_t                              rc = 0;
 	struct msm_sensor_ctrl_t            *s_ctrl = NULL;
@@ -753,6 +809,7 @@ int32_t msm_sensor_driver_probe(void *setting,
 
 	unsigned long                        mount_pos = 0;
 	uint32_t                             is_yuv;
+	bool                                 flash_supported = true;
 
 	/* Validate input parameters */
 	if (!setting) {
@@ -774,28 +831,27 @@ int32_t msm_sensor_driver_probe(void *setting,
 			rc = -ENOMEM;
 			goto free_slave_info;
 		}
-		if (copy_from_user((void *)slave_info32, setting,
-			sizeof(*slave_info32))) {
-				pr_err("failed: copy_from_user");
-				rc = -EFAULT;
-				kfree(slave_info32);
-				goto free_slave_info;
-			}
+		rc = msm_sensor_copy_slave_info32(setting, slave_info32,
+			legacy_compat, &flash_supported);
+		if (rc) {
+			kfree(slave_info32);
+			goto free_slave_info;
+		}
 
-		strlcpy(slave_info->actuator_name, slave_info32->actuator_name,
-			sizeof(slave_info->actuator_name));
-
-		strlcpy(slave_info->eeprom_name, slave_info32->eeprom_name,
-			sizeof(slave_info->eeprom_name));
-
-		strlcpy(slave_info->sensor_name, slave_info32->sensor_name,
-			sizeof(slave_info->sensor_name));
-
-		strlcpy(slave_info->ois_name, slave_info32->ois_name,
-			sizeof(slave_info->ois_name));
-
-		strlcpy(slave_info->flash_name, slave_info32->flash_name,
-			sizeof(slave_info->flash_name));
+		if (strscpy(slave_info->actuator_name, slave_info32->actuator_name,
+				sizeof(slave_info->actuator_name)) < 0 ||
+		    strscpy(slave_info->eeprom_name, slave_info32->eeprom_name,
+				sizeof(slave_info->eeprom_name)) < 0 ||
+		    strscpy(slave_info->sensor_name, slave_info32->sensor_name,
+				sizeof(slave_info->sensor_name)) < 0 ||
+		    strscpy(slave_info->ois_name, slave_info32->ois_name,
+				sizeof(slave_info->ois_name)) < 0 ||
+		    strscpy(slave_info->flash_name, slave_info32->flash_name,
+				sizeof(slave_info->flash_name)) < 0) {
+			kfree(slave_info32);
+			rc = -EINVAL;
+			goto free_slave_info;
+		}
 
 		slave_info->addr_type = slave_info32->addr_type;
 		slave_info->camera_id = slave_info32->camera_id;
@@ -1037,6 +1093,9 @@ CSID_TG:
 		pr_err("%s failed %d\n", __func__, __LINE__);
 		goto free_camera_info;
 	}
+
+	if (!flash_supported)
+		s_ctrl->sensordata->sensor_info->subdev_id[SUB_MODULE_LED_FLASH] = -1;
 
 	/* Power up and probe sensor */
 	rc = s_ctrl->func_tbl->sensor_power_up(s_ctrl);
