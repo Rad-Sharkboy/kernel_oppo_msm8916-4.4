@@ -48,6 +48,8 @@ int32_t msm_camera_cci_i2c_read(struct msm_camera_i2c_client *client,
 		return rc;
 	}
 	rc = cci_ctrl.status;
+	if (rc < 0)
+		return rc;
 	if (data_type == MSM_CAMERA_I2C_BYTE_DATA)
 		*data = buf[0];
 	else
@@ -61,11 +63,10 @@ int32_t msm_camera_cci_i2c_read_seq(struct msm_camera_i2c_client *client,
 	uint32_t addr, uint8_t *data, uint32_t num_byte)
 {
 	int32_t rc = -EFAULT;
-	unsigned char *buf = NULL;
-	int i;
+	u8 small[64] = { 0 }, *buf = small;
 	struct msm_camera_cci_ctrl cci_ctrl;
 
-	if ((client->addr_type != MSM_CAMERA_I2C_BYTE_ADDR
+	if (!client || !data || (client->addr_type != MSM_CAMERA_I2C_BYTE_ADDR
 		&& client->addr_type != MSM_CAMERA_I2C_WORD_ADDR
 		&& client->addr_type != MSM_CAMERA_I2C_3B_ADDR
 		&& client->addr_type != MSM_CAMERA_I2C_DWORD_ADDR)
@@ -78,10 +79,10 @@ int32_t msm_camera_cci_i2c_read_seq(struct msm_camera_i2c_client *client,
 		return rc;
 	}
 
-	buf = kzalloc(num_byte, GFP_KERNEL);
-	if (!buf) {
-		pr_err("%s:%d no memory\n", __func__, __LINE__);
-		return -ENOMEM;
+	if (num_byte > sizeof(small)) {
+		buf = kzalloc(num_byte, GFP_KERNEL);
+		if (!buf)
+			return -ENOMEM;
 	}
 	cci_ctrl.cmd = MSM_CCI_I2C_READ;
 	cci_ctrl.cci_info = client->cci_client;
@@ -92,16 +93,12 @@ int32_t msm_camera_cci_i2c_read_seq(struct msm_camera_i2c_client *client,
 	cci_ctrl.status = -EFAULT;
 	rc = v4l2_subdev_call(client->cci_client->cci_subdev,
 			core, ioctl, VIDIOC_MSM_CCI_CFG, &cci_ctrl);
-	CDBG("%s line %d rc = %d\n", __func__, __LINE__, rc);
-	rc = cci_ctrl.status;
-
-	S_I2C_DBG("%s addr = 0x%x", __func__, addr);
-	for (i = 0; i < num_byte; i++) {
-		data[i] = buf[i];
-		S_I2C_DBG("Byte %d: 0x%x\n", i, buf[i]);
-		S_I2C_DBG("Data: 0x%x\n", data[i]);
-	}
-	kfree(buf);
+	if (!rc)
+		rc = cci_ctrl.status;
+	if (!rc)
+		memcpy(data, buf, num_byte);
+	if (buf != small)
+		kfree(buf);
 	return rc;
 }
 
@@ -146,9 +143,9 @@ int32_t msm_camera_cci_i2c_write_seq(struct msm_camera_i2c_client *client,
 	int32_t rc = -EFAULT;
 	uint32_t i = 0;
 	struct msm_camera_cci_ctrl cci_ctrl;
-	struct msm_camera_i2c_reg_array *reg_conf_tbl = NULL;
+	struct msm_camera_i2c_reg_array small[16], *reg_conf_tbl = small;
 
-	if ((client->addr_type != MSM_CAMERA_I2C_BYTE_ADDR
+	if (!client || !data || (client->addr_type != MSM_CAMERA_I2C_BYTE_ADDR
 		&& client->addr_type != MSM_CAMERA_I2C_WORD_ADDR)
 		|| num_byte == 0)
 		return rc;
@@ -162,15 +159,14 @@ int32_t msm_camera_cci_i2c_write_seq(struct msm_camera_i2c_client *client,
 	S_I2C_DBG("%s reg addr = 0x%x num bytes: %d\n",
 		__func__, addr, num_byte);
 
-	reg_conf_tbl = kzalloc(num_byte *
-		(sizeof(struct msm_camera_i2c_reg_array)), GFP_KERNEL);
-	if (!reg_conf_tbl) {
-		pr_err("%s:%d no memory\n", __func__, __LINE__);
-		return -ENOMEM;
+	if (num_byte > ARRAY_SIZE(small)) {
+		reg_conf_tbl = kmalloc_array(num_byte, sizeof(*reg_conf_tbl),
+					     GFP_KERNEL);
+		if (!reg_conf_tbl)
+			return -ENOMEM;
 	}
-
-	reg_conf_tbl[0].reg_addr = addr;
 	for (i = 0; i < num_byte; i++) {
+		reg_conf_tbl[i].reg_addr = i ? 0 : addr;
 		reg_conf_tbl[i].reg_data = data[i];
 		reg_conf_tbl[i].delay = 0;
 	}
@@ -184,9 +180,10 @@ int32_t msm_camera_cci_i2c_write_seq(struct msm_camera_i2c_client *client,
 	rc = v4l2_subdev_call(client->cci_client->cci_subdev,
 			core, ioctl, VIDIOC_MSM_CCI_CFG, &cci_ctrl);
 	CDBG("%s line %d rc = %d\n", __func__, __LINE__, rc);
-	rc = cci_ctrl.status;
-	kfree(reg_conf_tbl);
-	reg_conf_tbl = NULL;
+	if (!rc)
+		rc = cci_ctrl.status;
+	if (reg_conf_tbl != small)
+		kfree(reg_conf_tbl);
 	return rc;
 }
 
@@ -271,7 +268,8 @@ int32_t msm_camera_cci_i2c_write_seq_table(
 	struct msm_camera_i2c_seq_reg_array *reg_setting;
 	uint16_t client_addr_type;
 
-	if (!client || !write_setting)
+	if (!client || !write_setting || !write_setting->size ||
+	    !write_setting->reg_setting)
 		return rc;
 
 	if ((write_setting->addr_type != MSM_CAMERA_I2C_BYTE_ADDR
@@ -282,20 +280,18 @@ int32_t msm_camera_cci_i2c_write_seq_table(
 	}
 
 	reg_setting = write_setting->reg_setting;
+	for (i = 0; i < write_setting->size; i++)
+		if (!reg_setting[i].reg_data_size ||
+		    reg_setting[i].reg_data_size > I2C_SEQ_REG_DATA_MAX)
+			return -EINVAL;
+
 	client_addr_type = client->addr_type;
 	client->addr_type = write_setting->addr_type;
-
-	if (reg_setting->reg_data_size > I2C_SEQ_REG_DATA_MAX) {
-		pr_err("%s: number of bytes %u exceeding the max supported %d\n",
-		__func__, reg_setting->reg_data_size, I2C_SEQ_REG_DATA_MAX);
-		return rc;
-	}
-
 	for (i = 0; i < write_setting->size; i++) {
 		rc = msm_camera_cci_i2c_write_seq(client, reg_setting->reg_addr,
 			reg_setting->reg_data, reg_setting->reg_data_size);
 		if (rc < 0)
-			return rc;
+			goto restore;
 		reg_setting++;
 	}
 	if (write_setting->delay > 20)
@@ -304,6 +300,7 @@ int32_t msm_camera_cci_i2c_write_seq_table(
 		usleep_range(write_setting->delay * 1000, (write_setting->delay
 			* 1000) + 1000);
 
+restore:
 	client->addr_type = client_addr_type;
 	return rc;
 }
