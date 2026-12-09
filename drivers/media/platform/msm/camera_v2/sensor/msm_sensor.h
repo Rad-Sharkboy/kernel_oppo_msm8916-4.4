@@ -120,6 +120,39 @@ int32_t msm_sensor_init_gpio_pin_tbl(struct device_node *of_node,
 	struct msm_camera_gpio_conf *gconf, uint16_t *gpio_array,
 	uint16_t gpio_array_size);
 #ifdef CONFIG_COMPAT
+#define MSM_SENSOR_LEGACY_TOF_INDEX 11
+#define MSM_SENSOR_LEGACY_SUBDEVS 12
+
+struct msm_sensor_info_legacy32 {
+	char sensor_name[MAX_SENSOR_NAME];
+	u32 session_id;
+	s32 subdev_id[MSM_SENSOR_LEGACY_SUBDEVS];
+	s32 subdev_intf[MSM_SENSOR_LEGACY_SUBDEVS];
+	u8 is_mount_angle_valid;
+	u32 sensor_mount_angle;
+	s32 modes_supported;
+	enum camb_position_t position;
+};
+
+static inline void msm_sensor_info_to_legacy32(
+	struct msm_sensor_info_legacy32 *out,
+	const struct msm_sensor_info_t *info)
+{
+	BUILD_BUG_ON(SUB_MODULE_OIS + 1 != MSM_SENSOR_LEGACY_TOF_INDEX);
+	memset(out, 0, sizeof(*out));
+	memcpy(out->sensor_name, info->sensor_name, sizeof(out->sensor_name));
+	out->session_id = info->session_id;
+	memcpy(out->subdev_id, info->subdev_id,
+		MSM_SENSOR_LEGACY_TOF_INDEX * sizeof(out->subdev_id[0]));
+	memcpy(out->subdev_intf, info->subdev_intf,
+		MSM_SENSOR_LEGACY_TOF_INDEX * sizeof(out->subdev_intf[0]));
+	out->subdev_id[MSM_SENSOR_LEGACY_TOF_INDEX] = -1;
+	out->is_mount_angle_valid = info->is_mount_angle_valid;
+	out->sensor_mount_angle = info->sensor_mount_angle;
+	out->modes_supported = info->modes_supported;
+	out->position = info->position;
+}
+
 long msm_sensor_subdev_fops_ioctl(struct file *file,
 	unsigned int cmd,
 	unsigned long arg);

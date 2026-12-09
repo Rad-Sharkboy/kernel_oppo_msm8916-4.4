@@ -124,20 +124,6 @@ static long msm_sensor_init_subdev_ioctl(struct v4l2_subdev *sd,
 }
 
 #ifdef CONFIG_COMPAT
-#define MSM_SENSOR_LEGACY_TOF_INDEX 11
-#define MSM_SENSOR_LEGACY_SUBDEVS 12
-
-struct msm_sensor_info_legacy32 {
-	char sensor_name[MAX_SENSOR_NAME];
-	u32 session_id;
-	s32 subdev_id[MSM_SENSOR_LEGACY_SUBDEVS];
-	s32 subdev_intf[MSM_SENSOR_LEGACY_SUBDEVS];
-	u8 is_mount_angle_valid;
-	u32 sensor_mount_angle;
-	s32 modes_supported;
-	enum camb_position_t position;
-};
-
 struct sensor_init_cfg_legacy32 {
 	enum msm_sensor_init_cfg_type_t cfgtype;
 	struct msm_sensor_info_legacy32 probed_info;
@@ -157,25 +143,13 @@ static long msm_sensor_init_legacy_ioctl(struct v4l2_subdev *sd,
 	int rc;
 
 	BUILD_BUG_ON(VIDIOC_MSM_SENSOR_INIT_CFG_LEGACY32 != 0xc0bc56ca);
-	BUILD_BUG_ON(SUB_MODULE_OIS + 1 != MSM_SENSOR_LEGACY_TOF_INDEX);
 	cfg.cfgtype = reply->cfgtype;
 	cfg.cfg.setting = compat_ptr(reply->setting);
 	rc = msm_sensor_driver_cmd(v4l2_get_subdevdata(sd), &cfg, true);
 	if (rc < 0 || cfg.cfgtype != CFG_SINIT_PROBE)
 		return rc;
 
-	memset(out, 0, sizeof(*out));
-	memcpy(out->sensor_name, info->sensor_name, sizeof(out->sensor_name));
-	out->session_id = info->session_id;
-	memcpy(out->subdev_id, info->subdev_id,
-		MSM_SENSOR_LEGACY_TOF_INDEX * sizeof(out->subdev_id[0]));
-	memcpy(out->subdev_intf, info->subdev_intf,
-		MSM_SENSOR_LEGACY_TOF_INDEX * sizeof(out->subdev_intf[0]));
-	out->subdev_id[MSM_SENSOR_LEGACY_TOF_INDEX] = -1;
-	out->is_mount_angle_valid = info->is_mount_angle_valid;
-	out->sensor_mount_angle = info->sensor_mount_angle;
-	out->modes_supported = info->modes_supported;
-	out->position = info->position;
+	msm_sensor_info_to_legacy32(out, info);
 	strlcpy(reply->entity_name, cfg.entity_name, sizeof(reply->entity_name));
 
 	return rc;

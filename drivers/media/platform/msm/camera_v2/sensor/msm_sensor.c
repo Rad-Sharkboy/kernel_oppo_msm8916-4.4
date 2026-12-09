@@ -359,12 +359,51 @@ static long msm_sensor_subdev_ioctl(struct v4l2_subdev *sd,
 }
 
 #ifdef CONFIG_COMPAT
+struct sensorb_cfg_legacy_data32 {
+	s32 cfgtype;
+	union {
+		struct msm_sensor_info_legacy32 sensor_info;
+		struct msm_sensor_init_params sensor_init_params;
+		compat_uptr_t setting;
+	} cfg;
+};
+
+#define VIDIOC_MSM_SENSOR_CFG_LEGACY32 \
+	_IOWR('V', BASE_VIDIOC_PRIVATE + 1, struct sensorb_cfg_legacy_data32)
+
+static long msm_sensor_legacy_cfg_ioctl(struct v4l2_subdev *sd,
+	struct sensorb_cfg_legacy_data32 *old)
+{
+	struct sensorb_cfg_data32 cfg = { 0 };
+	long rc;
+
+	BUILD_BUG_ON(VIDIOC_MSM_SENSOR_CFG_LEGACY32 != 0xc09856c1);
+	if (old->cfgtype < 0 || old->cfgtype > CFG_SET_STREAM_TYPE)
+		return -ENOIOCTLCMD;
+
+	cfg.cfgtype = old->cfgtype;
+	cfg.cfg.setting = old->cfg.setting;
+	rc = msm_sensor_subdev_ioctl(sd, VIDIOC_MSM_SENSOR_CFG, &cfg);
+	if (rc < 0)
+		return rc;
+
+	if (cfg.cfgtype == CFG_GET_SENSOR_INFO)
+		msm_sensor_info_to_legacy32(&old->cfg.sensor_info,
+					   &cfg.cfg.sensor_info);
+	else if (cfg.cfgtype == CFG_GET_SENSOR_INIT_PARAMS)
+		old->cfg.sensor_init_params = cfg.cfg.sensor_init_params;
+
+	return rc;
+}
+
 static long msm_sensor_subdev_do_ioctl(
 	struct file *file, unsigned int cmd, void *arg)
 {
 	struct video_device *vdev = video_devdata(file);
 	struct v4l2_subdev *sd = vdev_to_v4l2_subdev(vdev);
 	switch (cmd) {
+	case VIDIOC_MSM_SENSOR_CFG_LEGACY32:
+		return msm_sensor_legacy_cfg_ioctl(sd, arg);
 	case VIDIOC_MSM_SENSOR_CFG32:
 		cmd = VIDIOC_MSM_SENSOR_CFG;
 	default:
