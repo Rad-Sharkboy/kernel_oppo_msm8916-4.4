@@ -7046,6 +7046,15 @@ qca_wlan_vendor_attr_policy[QCA_WLAN_VENDOR_ATTR_MAX+1] = {
  *
  * Return: 0 on success and errno on failure
  */
+/* QCA vendor link-properties uses the original rate flag layout. */
+enum hdd_link_rate_flags {
+    HDD_LINK_RATE_MCS = BIT(0),
+    HDD_LINK_RATE_VHT_MCS = BIT(1),
+    HDD_LINK_RATE_40_MHZ = BIT(2),
+    HDD_LINK_RATE_80_MHZ = BIT(3),
+    HDD_LINK_RATE_SHORT_GI = BIT(6),
+};
+
 static int wlan_hdd_cfg80211_get_link_properties(struct wiphy *wiphy,
         struct wireless_dev *wdev,
         const void *data,
@@ -7157,23 +7166,23 @@ static int wlan_hdd_cfg80211_get_link_properties(struct wiphy *wiphy,
 
     if (!(rate_flags & eHAL_TX_RATE_LEGACY)) {
         if (rate_flags & eHAL_TX_RATE_VHT80) {
-            final_rate_flags |= RATE_INFO_FLAGS_VHT_MCS;
-            final_rate_flags |= RATE_INFO_FLAGS_80_MHZ_WIDTH;
+            final_rate_flags |= HDD_LINK_RATE_VHT_MCS;
+            final_rate_flags |= HDD_LINK_RATE_80_MHZ;
         } else if (rate_flags & eHAL_TX_RATE_VHT40) {
-            final_rate_flags |= RATE_INFO_FLAGS_VHT_MCS;
-            final_rate_flags |= RATE_INFO_FLAGS_40_MHZ_WIDTH;
+            final_rate_flags |= HDD_LINK_RATE_VHT_MCS;
+            final_rate_flags |= HDD_LINK_RATE_40_MHZ;
         } else if (rate_flags & eHAL_TX_RATE_VHT20) {
-            final_rate_flags |= RATE_INFO_FLAGS_VHT_MCS;
+            final_rate_flags |= HDD_LINK_RATE_VHT_MCS;
         } else if (rate_flags & (eHAL_TX_RATE_HT20 | eHAL_TX_RATE_HT40)) {
-            final_rate_flags |= RATE_INFO_FLAGS_MCS;
+            final_rate_flags |= HDD_LINK_RATE_MCS;
             if (rate_flags & eHAL_TX_RATE_HT40)
-                final_rate_flags |= RATE_INFO_FLAGS_40_MHZ_WIDTH;
+                final_rate_flags |= HDD_LINK_RATE_40_MHZ;
         }
 
         if (rate_flags & eHAL_TX_RATE_SGI) {
-            if (!(final_rate_flags & RATE_INFO_FLAGS_VHT_MCS))
-                final_rate_flags |= RATE_INFO_FLAGS_MCS;
-            final_rate_flags |= RATE_INFO_FLAGS_SHORT_GI;
+            if (!(final_rate_flags & HDD_LINK_RATE_VHT_MCS))
+                final_rate_flags |= HDD_LINK_RATE_MCS;
+            final_rate_flags |= HDD_LINK_RATE_SHORT_GI;
         }
     }
 
@@ -16303,7 +16312,7 @@ static int __wlan_hdd_cfg80211_get_station(struct wiphy *wiphy, struct net_devic
     wlan_hdd_get_snr(pAdapter, &snr);
     pHddStaCtx->conn_info.signal = sinfo->signal;
     pHddStaCtx->conn_info.noise = pHddStaCtx->conn_info.signal - snr;
-    sinfo->filled |= STATION_INFO_SIGNAL;
+    sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
 
     /*overwrite rate_flags if MAX link-speed need to be reported*/
     if ((eHDD_LINK_SPEED_REPORT_MAX == pCfg->reportMaxLinkSpeed) ||
@@ -16583,12 +16592,12 @@ static int __wlan_hdd_cfg80211_get_station(struct wiphy *wiphy, struct net_devic
             if (rate_flags & eHAL_TX_RATE_VHT80)
             {
                 sinfo->txrate.flags |= RATE_INFO_FLAGS_VHT_MCS;
-                sinfo->txrate.flags |= RATE_INFO_FLAGS_80_MHZ_WIDTH;
+                sinfo->txrate.bw = RATE_INFO_BW_80;
             }
             else if (rate_flags & eHAL_TX_RATE_VHT40)
             {
                 sinfo->txrate.flags |= RATE_INFO_FLAGS_VHT_MCS;
-                sinfo->txrate.flags |= RATE_INFO_FLAGS_40_MHZ_WIDTH;
+                sinfo->txrate.bw = RATE_INFO_BW_40;
             }
             else if (rate_flags & eHAL_TX_RATE_VHT20)
             {
@@ -16600,7 +16609,7 @@ static int __wlan_hdd_cfg80211_get_station(struct wiphy *wiphy, struct net_devic
                 sinfo->txrate.flags |= RATE_INFO_FLAGS_MCS;
                 if (rate_flags & eHAL_TX_RATE_HT40)
                 {
-                    sinfo->txrate.flags |= RATE_INFO_FLAGS_40_MHZ_WIDTH;
+                    sinfo->txrate.bw = RATE_INFO_BW_40;
                 }
             }
             if (rate_flags & eHAL_TX_RATE_SGI)
@@ -16648,12 +16657,12 @@ static int __wlan_hdd_cfg80211_get_station(struct wiphy *wiphy, struct net_devic
             }
             if (rate_flags & eHAL_TX_RATE_HT40)
             {
-                sinfo->txrate.flags |= RATE_INFO_FLAGS_40_MHZ_WIDTH;
+                sinfo->txrate.bw = RATE_INFO_BW_40;
             }
 #ifdef WLAN_FEATURE_11AC
             else if (rate_flags & eHAL_TX_RATE_VHT80)
             {
-                sinfo->txrate.flags |= RATE_INFO_FLAGS_80_MHZ_WIDTH;
+                sinfo->txrate.bw = RATE_INFO_BW_80;
             }
 #endif /* WLAN_FEATURE_11AC */
 #ifdef LINKSPEED_DEBUG_ENABLED
@@ -16663,7 +16672,7 @@ static int __wlan_hdd_cfg80211_get_station(struct wiphy *wiphy, struct net_devic
 #endif //LINKSPEED_DEBUG_ENABLED
         }
     }
-    sinfo->filled |= STATION_INFO_TX_BITRATE;
+    sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
 
     sinfo->tx_packets =
        pAdapter->hdd_stats.summary_stat.tx_frm_cnt[0] +
@@ -16684,12 +16693,12 @@ static int __wlan_hdd_cfg80211_get_station(struct wiphy *wiphy, struct net_devic
        pAdapter->hdd_stats.summary_stat.fail_cnt[3];
 
     sinfo->filled |=
-       STATION_INFO_TX_PACKETS |
-       STATION_INFO_TX_RETRIES |
-       STATION_INFO_TX_FAILED;
+       BIT_ULL(NL80211_STA_INFO_TX_PACKETS) |
+       BIT_ULL(NL80211_STA_INFO_TX_RETRIES) |
+       BIT_ULL(NL80211_STA_INFO_TX_FAILED);
 
     sinfo->rx_packets = pAdapter->hdd_stats.summary_stat.rx_frm_cnt;
-    sinfo->filled |= STATION_INFO_RX_PACKETS;
+    sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
 
     vos_mem_copy(&pHddStaCtx->conn_info.txrate,
                  &sinfo->txrate, sizeof(sinfo->txrate));
@@ -17742,7 +17751,16 @@ static int __wlan_hdd_cfg80211_sched_scan_start(struct wiphy *wiphy,
         pnoRequest.scanTimers.ucScanTimersCount =
                                                HDD_PNO_SCAN_TIMERS_SET_MULTIPLE;
 
-    tempInterval = (request->interval)/1000;
+    if (request->n_scan_plans != 1 || !request->scan_plans[0].interval) {
+        ret = -EINVAL;
+        goto error;
+    }
+
+    tempInterval = request->scan_plans[0].interval;
+    if (tempInterval > (U32_MAX >> (pnoRequest.scanTimers.ucScanTimersCount - 1))) {
+        ret = -EINVAL;
+        goto error;
+    }
     VOS_TRACE(VOS_MODULE_ID_HDD, VOS_TRACE_LEVEL_INFO,
               "Base scan interval = %d PNOScanTimerRepeatValue = %d",
               tempInterval, pHddCtx->cfg_ini->configPNOScanTimerRepeatValue);

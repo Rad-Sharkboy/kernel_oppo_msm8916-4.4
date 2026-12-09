@@ -2441,6 +2441,7 @@ VOS_STATUS WDA_prepareConfigTLV(v_PVOID_t pVosContext,
    tlvStruct = (tHalCfg *)( (tANI_U8 *) tlvStruct
                            + sizeof(tHalCfg) + tlvStruct->length) ;
 
+#ifdef QWLAN_HAL_CFG_ENABLE_POWERSAVE_OFFLOAD
    /*  QWLAN_HAL_CFG_ENABLE_POWERSAVE_OFFLOAD  */
    tlvStruct->type = QWLAN_HAL_CFG_ENABLE_POWERSAVE_OFFLOAD;
    tlvStruct->length = sizeof(tANI_U32);
@@ -2455,6 +2456,7 @@ VOS_STATUS WDA_prepareConfigTLV(v_PVOID_t pVosContext,
 
    tlvStruct = (tHalCfg *)( (tANI_U8 *) tlvStruct
                             + sizeof(tHalCfg) + tlvStruct->length);
+#endif
    wdiStartParams->usConfigBufferLen = (tANI_U8 *)tlvStruct - tlvStructStart;
 
 #ifdef WLAN_DEBUG
