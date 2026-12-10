@@ -1,5 +1,18 @@
 # Oppo A37 4.4 Kernel Changelog
 
+## A37 boot troubleshooting (2026-12-10)
+
+### Boot and USB
+
+- **Recovery logs:** Match TWRP's persistent console and message layout so recovery can read failed Android boots.
+- **USB:** Keep soft disconnect separate from cable state, avoid calling back into the USB gadget core from pull-up, and restore normal PHY signaling before enumeration.
+
+### Kernel cleanup
+
+- **Test drivers:** Remove the USB compliance fixture and SMP2P self-test from the A37 build.
+
+Bring-up 02 reached the boot animation and recorded two Android system server watchdog reports. The cause of the main-thread stall still needs a trace from the next boot.
+
 ## A37 LineageOS 17.1 bring-up (2026-12-10)
 
 ### Display and CPU
