@@ -34,7 +34,7 @@
 
 	lm3642: flashlight {
 		cell-index = <0>;
-		compatible = "ti,lm3642";
+		compatible = "oppo,a37-lm3642", "ti,lm3642";
 		status = "okay";
 		qcom,cci-master = <0>;
 		qcom,slave-id = <0xc6 0x00 0x00>;
