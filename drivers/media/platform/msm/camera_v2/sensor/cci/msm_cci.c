@@ -1315,7 +1315,7 @@ static int32_t msm_cci_init(struct v4l2_subdev *sd,
 	uint32_t *clk_rates  = NULL;
 
 	cci_dev = v4l2_get_subdevdata(sd);
-	if (!cci_dev || !c_ctrl) {
+	if (!cci_dev || !c_ctrl || !c_ctrl->cci_info) {
 		pr_err("%s:%d failed: invalid params %pK %pK\n", __func__,
 			__LINE__, cci_dev, c_ctrl);
 		rc = -EINVAL;
@@ -1330,6 +1330,8 @@ static int32_t msm_cci_init(struct v4l2_subdev *sd,
 	}
 
 	if (cci_dev->ref_count++) {
+		if (c_ctrl->cci_info->share_active_bus)
+			return 0;
 		CDBG("%s ref_count %d\n", __func__, cci_dev->ref_count);
 		master = c_ctrl->cci_info->cci_i2c_master;
 		CDBG("%s:%d master %d\n", __func__, __LINE__, master);
@@ -1536,21 +1538,18 @@ request_gpio_failed:
 
 static int32_t msm_cci_release(struct v4l2_subdev *sd)
 {
-	uint8_t i = 0, rc = 0;
+	unsigned int i;
+	int rc = 0, vote_rc;
 	struct cci_device *cci_dev;
 
 	cci_dev = v4l2_get_subdevdata(sd);
 	if (!cci_dev->ref_count || cci_dev->cci_state != CCI_STATE_ENABLED) {
 		pr_err("%s invalid ref count %d / cci state %d\n",
 			__func__, cci_dev->ref_count, cci_dev->cci_state);
-		rc = -EINVAL;
-		goto ahb_vote_suspend;
+		return -EINVAL;
 	}
-	if (--cci_dev->ref_count) {
-		CDBG("%s ref_count Exit %d\n", __func__, cci_dev->ref_count);
-		rc = 0;
-		goto ahb_vote_suspend;
-	}
+	if (--cci_dev->ref_count)
+		return 0;
 	for (i = 0; i < MASTER_MAX; i++)
 		if (cci_dev->write_wq[i])
 			flush_workqueue(cci_dev->write_wq[i]);
@@ -1570,10 +1569,10 @@ static int32_t msm_cci_release(struct v4l2_subdev *sd)
 		pr_err("%s:%d cci unconfig_vreg failed\n", __func__, __LINE__);
 
 	if (cci_dev->cci_pinctrl_status) {
-		rc = pinctrl_select_state(cci_dev->cci_pinctrl.pinctrl,
+		vote_rc = pinctrl_select_state(cci_dev->cci_pinctrl.pinctrl,
 				cci_dev->cci_pinctrl.gpio_state_suspend);
-		if (rc)
-			pr_err("%s:%d cannot set pin to active state\n",
+		if (vote_rc)
+			pr_err("%s:%d cannot set pin to suspend state\n",
 				__func__, __LINE__);
 	}
 	cci_dev->cci_pinctrl_status = 0;
@@ -1585,11 +1584,11 @@ static int32_t msm_cci_release(struct v4l2_subdev *sd)
 	cci_dev->cycles_per_us = 0;
 	cci_dev->cci_clk_src = 0;
 
-ahb_vote_suspend:
-	if (cam_config_ahb_clk(NULL, 0, CAM_AHB_CLIENT_CCI,
-		CAM_AHB_SUSPEND_VOTE) < 0)
+	vote_rc = cam_config_ahb_clk(NULL, 0, CAM_AHB_CLIENT_CCI,
+				     CAM_AHB_SUSPEND_VOTE);
+	if (vote_rc < 0)
 		pr_err("%s: failed to remove vote for AHB\n", __func__);
-	return rc;
+	return rc ? rc : vote_rc;
 }
 
 static int32_t msm_cci_write(struct v4l2_subdev *sd,
@@ -1662,15 +1661,20 @@ static int32_t msm_cci_write(struct v4l2_subdev *sd,
 static int32_t msm_cci_config(struct v4l2_subdev *sd,
 	struct msm_camera_cci_ctrl *cci_ctrl)
 {
+	struct cci_device *cci_dev = v4l2_get_subdevdata(sd);
 	int32_t rc = 0;
 	CDBG("%s line %d cmd %d\n", __func__, __LINE__,
 		cci_ctrl->cmd);
 	switch (cci_ctrl->cmd) {
 	case MSM_CCI_INIT:
+		mutex_lock(&cci_dev->power_lock);
 		rc = msm_cci_init(sd, cci_ctrl);
+		mutex_unlock(&cci_dev->power_lock);
 		break;
 	case MSM_CCI_RELEASE:
+		mutex_lock(&cci_dev->power_lock);
 		rc = msm_cci_release(sd);
+		mutex_unlock(&cci_dev->power_lock);
 		break;
 	case MSM_CCI_I2C_READ:
 		rc = msm_cci_i2c_read_bytes(sd, cci_ctrl);
@@ -2105,7 +2109,7 @@ static int msm_cci_probe(struct platform_device *pdev)
 		return -EFAULT;
 	}
 
-	new_cci_dev->ref_count = 0;
+	mutex_init(&new_cci_dev->power_lock);
 	new_cci_dev->base = msm_camera_get_reg_base(pdev, "cci", true);
 	if (!new_cci_dev->base) {
 		pr_err("%s: no mem resource?\n", __func__);
@@ -2158,13 +2162,13 @@ static int msm_cci_probe(struct platform_device *pdev)
 	if (rc)
 		pr_err("%s: failed to add child nodes, rc=%d\n", __func__, rc);
 	new_cci_dev->cci_state = CCI_STATE_DISABLED;
-	g_cci_subdev = &new_cci_dev->msm_sd.sd;
 	for (i = 0; i < MASTER_MAX; i++) {
 		new_cci_dev->write_wq[i] = create_singlethread_workqueue(
 								"msm_cci_wq");
 		if (!new_cci_dev->write_wq[i])
 			pr_err("Failed to create write wq\n");
 	}
+	g_cci_subdev = &new_cci_dev->msm_sd.sd;
 	CDBG("%s cci subdev %pK\n", __func__, &new_cci_dev->msm_sd.sd);
 	CDBG("%s line %d\n", __func__, __LINE__);
 	return 0;

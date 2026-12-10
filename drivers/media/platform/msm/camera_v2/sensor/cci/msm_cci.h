@@ -60,6 +60,7 @@ struct msm_camera_cci_client {
 	uint32_t timeout;
 	uint16_t retries;
 	uint16_t id_map;
+	bool share_active_bus;
 };
 
 enum msm_cci_cmd_type {
@@ -155,7 +156,8 @@ struct cci_device {
 	void __iomem *base;
 
 	uint32_t hw_version;
-	uint8_t ref_count;
+	unsigned int ref_count;
+	struct mutex power_lock;
 	enum msm_cci_state_t cci_state;
 	size_t num_clk;
 	size_t num_clk_cases;
