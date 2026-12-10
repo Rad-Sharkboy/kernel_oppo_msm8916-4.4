@@ -1,5 +1,10 @@
 # Oppo A37 4.4 Kernel Changelog
 
+## A37 boot image layout (2026-12-10)
+
+- **Boot packaging:** Load the clean V2.5 ramdisk at 0x82000000, beyond the 4.4 Image's full memory range and below the splash carveout.
+- **Recovery logs:** Supply the matching ramoops geometry in the boot command line in addition to the board device tree. The logs recovered after 03 were from TWRP's own kernel.
+
 ## A37 boot troubleshooting (2026-12-10)
 
 ### Boot and USB
