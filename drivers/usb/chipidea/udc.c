@@ -1593,22 +1593,21 @@ static int ci_udc_selfpowered(struct usb_gadget *_gadget, int is_on)
 static int ci_udc_pullup(struct usb_gadget *_gadget, int is_on)
 {
 	struct ci_hdrc *ci = container_of(_gadget, struct ci_hdrc, gadget);
+	int ret;
 
 	if (ci_otg_is_fsm_mode(ci) || ci->role == CI_ROLE_HOST)
 		return 0;
 
-	pr_info("ci_udc_pullup: is_on=%d, usb_phy=%p\n", is_on, ci->usb_phy);
+	dev_dbg(ci->dev, "gadget pullup %d\n", is_on);
 
 	if (is_on) {
 		ci_hdrc_enter_lpm(ci, false);
 
-		if (!ci->vbus_active) {
-			ci->vbus_active = 1;
-			usb_udc_vbus_handler(&ci->gadget, true);
+		if (ci->usb_phy) {
+			ret = usb_phy_notify_connect(ci->usb_phy, ci->gadget.speed);
+			if (ret)
+				return ret;
 		}
-
-		if (ci->usb_phy)
-			usb_phy_notify_connect(ci->usb_phy, ci->gadget.speed);
 
 		if (ci->ep0out && ci->ep0out->qh.dma)
 			hw_device_state(ci, ci->ep0out->qh.dma);
@@ -1622,10 +1621,6 @@ static int ci_udc_pullup(struct usb_gadget *_gadget, int is_on)
 		if (ci->usb_phy)
 			usb_phy_notify_disconnect(ci->usb_phy, ci->gadget.speed);
 
-		if (ci->vbus_active) {
-			ci->vbus_active = 0;
-			usb_udc_vbus_handler(&ci->gadget, false);
-		}
 	}
 
 	return 0;

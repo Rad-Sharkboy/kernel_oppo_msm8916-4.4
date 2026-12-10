@@ -246,8 +246,6 @@ static int msm_phy_notify_disconnect(struct usb_phy *phy,
 	struct msm_otg *motg = container_of(phy, struct msm_otg, phy);
 	int val;
 
-	pr_info("msm_phy_notify_disconnect: manual_pullup=%d\n", motg->manual_pullup);
-
 	if (motg->manual_pullup) {
 		val = ULPI_MISC_A_VBUSVLDEXT | ULPI_MISC_A_VBUSVLDEXTSEL;
 		ulpi_write(phy, val, ULPI_CLR(ULPI_MISC_A));
@@ -265,14 +263,22 @@ static int msm_phy_notify_connect(struct usb_phy *phy,
 				   enum usb_device_speed speed)
 {
 	struct msm_otg *motg = container_of(phy, struct msm_otg, phy);
-	int val;
-
-	pr_info("msm_phy_notify_connect: manual_pullup=%d speed=%d\n",
-		motg->manual_pullup, speed);
+	int val, ret;
 
 	if (motg->manual_pullup) {
+		val = ulpi_read(phy, ULPI_FUNC_CTRL);
+		if (val < 0)
+			return val;
+		val &= ~ULPI_FUNC_CTRL_OPMODE_MASK;
+		val |= ULPI_FUNC_CTRL_OPMODE_NORMAL | ULPI_FUNC_CTRL_SUSPENDM;
+		ret = ulpi_write(phy, val, ULPI_FUNC_CTRL);
+		if (ret < 0)
+			return ret;
+
 		val = ULPI_MISC_A_VBUSVLDEXTSEL | ULPI_MISC_A_VBUSVLDEXT;
-		ulpi_write(phy, val, ULPI_SET(ULPI_MISC_A));
+		ret = ulpi_write(phy, val, ULPI_SET(ULPI_MISC_A));
+		if (ret < 0)
+			return ret;
 
 		val = readl(USB_GENCONFIG_2);
 		val |= GENCONFIG_2_SESS_VLD_CTRL_EN;
